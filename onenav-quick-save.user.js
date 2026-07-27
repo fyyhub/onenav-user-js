@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OneNav Quick Save
 // @namespace    http://tampermonkey.net/
-// @version      1.0.1
+// @version      1.1.0
 // @description  快速保存当前页面到 OneNav 书签管理器
 // @author       Your Name
 // @match        *://*/*
@@ -13,6 +13,7 @@
 // @grant        GM.getValue
 // @connect      *
 // @run-at       document-idle
+// @noframes
 // @compatible   chrome 兼容 Tampermonkey 和 Violentmonkey
 // @compatible   firefox 兼容 Tampermonkey 和 Violentmonkey
 // @compatible   edge 兼容 Tampermonkey 和 Violentmonkey
@@ -20,6 +21,11 @@
 
 (function() {
     'use strict';
+
+    // 仅在顶层页面显示，避免每个 iframe 都创建一套悬浮按钮。
+    if (window.self !== window.top) {
+        return;
+    }
 
     // ============ GM API 兼容层 ============
     // 兼容 Tampermonkey 和 Violentmonkey
@@ -42,7 +48,7 @@
     const STYLES = `
         #onenav-float-btn {
             position: fixed;
-            right: 20px;
+            right: 0;
             bottom: 100px;
             width: 56px;
             height: 56px;
@@ -54,13 +60,35 @@
             display: flex;
             align-items: center;
             justify-content: center;
-            transition: all 0.3s ease;
+            transition: transform 0.25s ease, box-shadow 0.25s ease;
             user-select: none;
+            touch-action: none;
+            outline: none;
         }
 
-        #onenav-float-btn:hover {
-            transform: scale(1.1);
+        #onenav-float-btn[data-side="left"] {
+            left: 0;
+            right: auto;
+        }
+
+        #onenav-float-btn.is-hidden[data-side="right"] {
+            transform: translateX(46px);
+        }
+
+        #onenav-float-btn.is-hidden[data-side="left"] {
+            transform: translateX(-46px);
+        }
+
+        #onenav-float-btn:not(.is-hidden):hover,
+        #onenav-float-btn:not(.is-hidden):focus-visible {
+            transform: scale(1.06);
             box-shadow: 0 6px 20px rgba(102, 126, 234, 0.4);
+        }
+
+        #onenav-float-btn.is-dragging {
+            transition: none;
+            transform: none;
+            cursor: grabbing;
         }
 
         #onenav-float-btn svg {
@@ -409,45 +437,130 @@
     function createFloatButton() {
         const btn = document.createElement('div');
         btn.id = 'onenav-float-btn';
+        btn.className = 'is-hidden';
+        btn.dataset.side = 'right';
+        btn.setAttribute('role', 'button');
+        btn.setAttribute('tabindex', '0');
+        btn.setAttribute('aria-label', '保存当前页面到 OneNav');
+        btn.setAttribute('title', '保存到 OneNav（可拖动）');
         btn.innerHTML = `
             <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
                 <path d="M17,3H7C5.9,3,5,3.9,5,5v16l7-3l7,3V5C19,3.9,18.1,3,17,3z"/>
             </svg>
         `;
 
-        // 拖拽功能
         let isDragging = false;
-        let currentX, currentY, initialX, initialY;
+        let hasMoved = false;
+        let hideTimer = null;
+        let startX = 0;
+        let startY = 0;
+        let originLeft = 0;
+        let originTop = 0;
 
-        btn.addEventListener('mousedown', dragStart);
-        document.addEventListener('mousemove', drag);
-        document.addEventListener('mouseup', dragEnd);
-
-        function dragStart(e) {
-            initialX = e.clientX - btn.offsetLeft;
-            initialY = e.clientY - btn.offsetTop;
-            isDragging = true;
+        function reveal() {
+            clearTimeout(hideTimer);
+            btn.classList.remove('is-hidden');
         }
 
-        function drag(e) {
+        function hide(delay = 400) {
+            clearTimeout(hideTimer);
+            hideTimer = setTimeout(() => {
+                if (!isDragging) {
+                    btn.classList.add('is-hidden');
+                }
+            }, delay);
+        }
+
+        function snapToEdge() {
+            const rect = btn.getBoundingClientRect();
+            const side = rect.left + rect.width / 2 < window.innerWidth / 2 ? 'left' : 'right';
+            const top = Math.min(Math.max(rect.top, 8), Math.max(8, window.innerHeight - rect.height - 8));
+
+            btn.dataset.side = side;
+            btn.style.top = `${top}px`;
+            btn.style.bottom = 'auto';
+            btn.style.left = side === 'left' ? '0' : 'auto';
+            btn.style.right = side === 'right' ? '0' : 'auto';
+        }
+
+        btn.addEventListener('pointerenter', (event) => {
+            if (event.pointerType !== 'touch') reveal();
+        });
+        btn.addEventListener('pointerleave', () => hide());
+
+        btn.addEventListener('pointerdown', (event) => {
+            // 触屏设备第一次点击侧边触发区时只展开按钮。
+            if (event.pointerType === 'touch' && btn.classList.contains('is-hidden')) {
+                event.preventDefault();
+                reveal();
+                hide(2500);
+                return;
+            }
+
+            event.preventDefault();
+            reveal();
+            isDragging = true;
+            hasMoved = false;
+            btn.classList.add('is-dragging');
+
+            const rect = btn.getBoundingClientRect();
+            startX = event.clientX;
+            startY = event.clientY;
+            originLeft = rect.left;
+            originTop = rect.top;
+            btn.setPointerCapture(event.pointerId);
+        });
+
+        btn.addEventListener('pointermove', (event) => {
             if (!isDragging) return;
-            e.preventDefault();
 
-            currentX = e.clientX - initialX;
-            currentY = e.clientY - initialY;
+            const deltaX = event.clientX - startX;
+            const deltaY = event.clientY - startY;
+            if (!hasMoved && Math.hypot(deltaX, deltaY) < 5) return;
 
-            btn.style.left = currentX + 'px';
-            btn.style.top = currentY + 'px';
+            hasMoved = true;
+            const left = Math.min(Math.max(originLeft + deltaX, 0), window.innerWidth - btn.offsetWidth);
+            const top = Math.min(Math.max(originTop + deltaY, 0), window.innerHeight - btn.offsetHeight);
+            btn.style.left = `${left}px`;
+            btn.style.top = `${top}px`;
             btn.style.right = 'auto';
             btn.style.bottom = 'auto';
-        }
+        });
 
-        function dragEnd(e) {
-            if (isDragging && Math.abs(e.clientX - (initialX + btn.offsetLeft)) < 5) {
-                showModal();
-            }
+        btn.addEventListener('pointerup', (event) => {
+            if (!isDragging) return;
+
             isDragging = false;
-        }
+            btn.classList.remove('is-dragging');
+            if (btn.hasPointerCapture(event.pointerId)) {
+                btn.releasePointerCapture(event.pointerId);
+            }
+
+            if (hasMoved) {
+                snapToEdge();
+                hide(500);
+            } else {
+                showModal();
+                hide(0);
+            }
+        });
+
+        btn.addEventListener('pointercancel', () => {
+            isDragging = false;
+            btn.classList.remove('is-dragging');
+            snapToEdge();
+            hide(500);
+        });
+
+        btn.addEventListener('focus', reveal);
+        btn.addEventListener('blur', () => hide());
+        btn.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                showModal();
+                hide(0);
+            }
+        });
 
         return btn;
     }
